@@ -368,6 +368,12 @@ func (r *Repository) ResolveRef(refName string) (plumbing.Hash, error) {
 // refuses to create one, but the objects came from somewhere.
 func (r *Repository) peelTag(hash plumbing.Hash) plumbing.Hash {
 	for range 32 {
+		// The type comes from the object header alone. Asking for a TagObject
+		// outright inflated the whole object only to find, nearly always, a
+		// commit.
+		if typ, err := storer.EncodedObjectType(r.storer, hash); err != nil || typ != plumbing.TagObject {
+			return hash
+		}
 		tagObj, err := r.repo.TagObject(hash)
 		if err != nil {
 			return hash
@@ -590,7 +596,7 @@ func (r *Repository) ImportPackfile(reader io.Reader) (string, error) {
 		var sha string
 		if len(fields) >= 2 && (fields[0] == "pack" || fields[0] == "keep") {
 			sha = fields[1]
-		} else if len(fields) >= 1 && isHexObjectID(fields[0]) {
+		} else if len(fields) >= 1 && plumbing.IsHash(fields[0]) {
 			sha = fields[0]
 		}
 		if sha == "" {
@@ -764,11 +770,11 @@ func OpenObjectStore(gitDir string) (storer.EncodedObjectStorer, error) {
 func HasObjects(store storer.EncodedObjectStorer, oids []string) []string {
 	var missing []string
 	for _, oid := range oids {
-		if !isHexObjectID(oid) {
+		if !plumbing.IsHash(oid) {
 			missing = append(missing, oid)
 			continue
 		}
-		if _, err := store.EncodedObject(plumbing.AnyObject, plumbing.NewHash(oid)); err != nil {
+		if err := store.HasEncodedObject(plumbing.NewHash(oid)); err != nil {
 			missing = append(missing, oid)
 		}
 	}
@@ -840,7 +846,7 @@ func Reachable(store storer.EncodedObjectStorer, starts []string) map[string]boo
 	for len(frontier) > 0 {
 		var next []string
 		for _, sha := range frontier {
-			if seen[sha] || !isHexObjectID(sha) {
+			if seen[sha] || !plumbing.IsHash(sha) {
 				continue
 			}
 			seen[sha] = true
@@ -878,7 +884,7 @@ func BoundaryFor(store storer.EncodedObjectStorer, tips []string, rule DeepenRul
 	parents := make(map[string][]string)
 	frontier := make([]string, 0, len(tips))
 	for _, tip := range tips {
-		if !isHexObjectID(tip) {
+		if !plumbing.IsHash(tip) {
 			return nil, nil, fmt.Errorf("invalid object id %q", tip)
 		}
 		frontier = append(frontier, tip)
@@ -942,7 +948,7 @@ func BoundaryAtDepth(store storer.EncodedObjectStorer, tips []string, depth int)
 //
 // Returns nil when the history is shorter than depth, which needs no boundary.
 func (r *Repository) ShallowBoundary(tip string, depth int) ([]string, error) {
-	if !isHexObjectID(tip) {
+	if !plumbing.IsHash(tip) {
 		return nil, fmt.Errorf("invalid object id %q", tip)
 	}
 	// The boundary is computed after the fetch has imported its packfiles, and
@@ -957,22 +963,6 @@ func (r *Repository) ShallowBoundary(tip string, depth int) ([]string, error) {
 		return nil, fmt.Errorf("failed to compute the shallow boundary for %s: %w", tip, err)
 	}
 	return boundary, nil
-}
-
-// isHexObjectID reports whether s looks like a git object ID in hex form
-// (40 characters for SHA-1, 64 for SHA-256).
-func isHexObjectID(s string) bool {
-	if len(s) != 40 && len(s) != 64 {
-		return false
-	}
-	for _, r := range s {
-		switch {
-		case r >= '0' && r <= '9', r >= 'a' && r <= 'f', r >= 'A' && r <= 'F':
-		default:
-			return false
-		}
-	}
-	return true
 }
 
 // SetReference updates or creates a git reference.
@@ -1115,12 +1105,18 @@ func (r *Repository) ScanLFSPointersIn(hashes []plumbing.Hash) ([]*lfs.Pointer, 
 	seenOIDs := make(map[string]bool)
 
 	for _, h := range hashes {
-		obj, err := r.storer.EncodedObject(plumbing.BlobObject, h)
-		if err != nil {
+		// Type and size come from the object header, so the trees and commits
+		// that make up most of a range, and blobs too large to be a pointer,
+		// are ruled out without being inflated.
+		if typ, err := storer.EncodedObjectType(r.storer, h); err != nil || typ != plumbing.BlobObject {
 			// Not a blob, or not present. Neither is a reason to fail the push.
 			continue
 		}
-		if obj.Size() > lfsPointerMaxSize {
+		if size, err := r.storer.EncodedObjectSize(h); err != nil || size > lfsPointerMaxSize {
+			continue
+		}
+		obj, err := r.storer.EncodedObject(plumbing.BlobObject, h)
+		if err != nil {
 			continue
 		}
 
@@ -1297,8 +1293,8 @@ func (r *Repository) PackedObjectsOf(hashes []plumbing.Hash) []PackedObject {
 		// store cannot size is still listed: an entry without a size costs a
 		// size lookup that has to go the slow way, whereas dropping the entry
 		// would make the pack look as though it did not hold the object.
-		if obj, err := r.storer.EncodedObject(plumbing.AnyObject, h); err == nil && obj != nil {
-			entry.Size = obj.Size()
+		if size, err := r.storer.EncodedObjectSize(h); err == nil {
+			entry.Size = size
 		}
 		out = append(out, entry)
 	}
@@ -1324,12 +1320,12 @@ func ObjectSizes(store storer.EncodedObjectStorer, oids []string) (map[string]in
 	sizes := make(map[string]int64, len(oids))
 	var missing []string
 	for _, oid := range oids {
-		obj, err := store.EncodedObject(plumbing.AnyObject, plumbing.NewHash(oid))
-		if err != nil || obj == nil {
+		size, err := store.EncodedObjectSize(plumbing.NewHash(oid))
+		if err != nil {
 			missing = append(missing, oid)
 			continue
 		}
-		sizes[oid] = obj.Size()
+		sizes[oid] = size
 	}
 	return sizes, missing
 }
